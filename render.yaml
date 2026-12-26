@@ -1,0 +1,21 @@
+# Render blueprint: https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: phyloc
+    runtime: docker
+    # The free plan loses accounts, keys and history on every restart and after 15 idle minutes.
+    # To keep them, move to a paid plan and uncomment the disk.
+    plan: free
+    # disk:
+    #   name: phyloc-data
+    #   mountPath: /app/data
+    #   sizeGB: 1
+    healthCheckPath: /api/health
+    envVars:
+      # Render asks for both when the blueprint is created. Use the values PhishX has.
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: CLIENT_IP_HEADER
+        value: cf-connecting-ip

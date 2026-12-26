@@ -108,6 +108,15 @@ docker run -p 3000:3000 --env-file .env -e HOST=0.0.0.0 -v phyloc-data:/app/data
 
 Accounts, keys and history live in `/app/data`. On any host, keep that folder on a persistent disk. Without one, every restart starts from an empty database.
 
+### Render
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Uditpandya07/Phyloc)
+
+`render.yaml` sets everything up and asks for the admin email and password. Two things to know:
+
+- The free plan has no disk, so accounts, keys and history are lost on every restart and after 15 idle minutes. `render.yaml` shows what to change to keep them.
+- Render blocks outgoing port 25, so Phyloc cannot ask a mail server whether a mailbox exists. The other checks work.
+
 ### Settings
 
 Copy `.env.example` to `.env`. Everything except the admin password is optional.
