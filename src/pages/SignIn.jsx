@@ -3,7 +3,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { request } from "../lib/api";
 import { useSession } from "../lib/session";
 import { useTitle } from "../lib/hooks";
-import { sampleRecords } from "../lib/crystal";
+import { crystalsOfChecks, sampleRecords } from "../lib/crystal";
 import ByPhishX from "../components/ByPhishX";
 import FacetEdge from "../components/FacetEdge";
 import Lattice from "../components/Lattice";
@@ -22,7 +22,7 @@ export default function SignIn() {
   const [busy, setBusy] = useState(false);
   const [sources, setSources] = useState([]);
   const [gemSize] = useState(() => Math.min(88, Math.max(48, (window.innerHeight - 470) / 6)));
-  const sample = useMemo(() => sampleRecords(121), []);
+  const sample = useMemo(() => crystalsOfChecks(sampleRecords(121)), []);
   useTitle(register ? "Create an account" : "Sign in");
 
   useEffect(() => {
@@ -72,7 +72,7 @@ export default function SignIn() {
           </p>
           {sources.length > 0 && <p className="door-sources">Breach data from {listNames(sources.map((source) => source.name))}</p>}
         </div>
-        <Lattice records={sample} largest={gemSize} decorative />
+        <Lattice crystals={sample} largest={gemSize} decorative />
         <FacetEdge vertical />
       </section>
       <section className="door-form">
