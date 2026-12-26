@@ -485,7 +485,7 @@ function renderLookupReport(lookup, user) {
       (component) => `
           <tr>
             <td>${escapeHtml(sourceNames[component.id] || component.id)}</td>
-            <td>${Math.round(component.weight * 100)}%</td>
+            <td>${component.available ? `${Math.round(component.weight * 100)}%` : "–"}</td>
             <td>${component.available ? component.score : "No answer"}</td>
           </tr>`,
     )

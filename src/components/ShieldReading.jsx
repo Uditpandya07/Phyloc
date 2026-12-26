@@ -69,7 +69,7 @@ export default function ShieldReading({ components, lookup }) {
                     {component.score}
                   </span>
                 )}
-                <small>{Math.round(source.weight * 100)}% of score</small>
+                {tone !== "absent" && <small>{Math.round(source.weight * 100)}% of score</small>}
               </span>
             </li>
           );
