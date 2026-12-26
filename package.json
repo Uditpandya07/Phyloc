@@ -1,7 +1,11 @@
 {
-  "name": "truemail",
+  "name": "phyloc",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
+  "description": "Find out if an email address can be trusted. A PhishX product.",
+  "engines": {
+    "node": ">=20.12"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -19,11 +23,10 @@
     "lucide-react": "^1.33.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "react-router-dom": "^6.30.1",
-    "recharts": "^3.10.1"
+    "react-router-dom": "^7.18.8"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.4.1",
-    "vite": "^5.4.10"
+    "vite": "^6.4.6"
   }
 }
