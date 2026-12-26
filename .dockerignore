@@ -3,3 +3,9 @@ dist
 npm-debug.log
 .git
 .gitignore
+.env
+.env.*
+!.env.example
+data
+.claude
+server/src
