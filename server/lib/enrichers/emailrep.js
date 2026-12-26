@@ -29,6 +29,15 @@ async function queryEmailRep(email, apiKey = null) {
       res.on('end', () => {
         try {
           const data = JSON.parse(body);
+          // A refusal (429, 401...) also arrives as JSON. It is not a reputation.
+          if (res.statusCode !== 200 || data.status === 'fail') {
+            resolve({
+              success: false,
+              error: data.reason || `EmailRep answered HTTP ${res.statusCode}`,
+              statusCode: res.statusCode
+            });
+            return;
+          }
           resolve({
             success: true,
             statusCode: res.statusCode,
