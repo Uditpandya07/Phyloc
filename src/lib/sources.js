@@ -115,12 +115,14 @@ function describeLookalike(lookalike, score) {
   }[lookalike.kind] || `Resembles ${lookalike.real}`;
 }
 
+const FORGERIES = { reject: " Forged mail is rejected", quarantine: " Forged mail goes to spam" };
+
 function describeMail(dns) {
   if (dns.mx?.refusesMail) return "The domain says it never accepts mail";
   if (!dns.mx?.hasMx) return "No mail server, so it cannot receive email";
   if (dns.smtp?.mailbox === "missing") return "Mail server found, but it says this mailbox does not exist";
   const rules = dns.senderRules;
-  const forged = !rules || rules.known === false ? "" : rules.dmarc && rules.dmarc.policy !== "none" ? " Forged mail is rejected" : rules.spf || rules.dmarc ? " Forged mail may get through" : " Nothing stops others forging it";
+  const forged = !rules || rules.known === false ? "" : FORGERIES[rules.dmarc?.policy] || (rules.spf || rules.dmarc ? " Forged mail may get through" : " Nothing stops others forging it");
   return `${dns.smtp?.valid ? "Mail server confirmed this mailbox." : "Has a mail server."}${forged}`;
 }
 
