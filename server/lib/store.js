@@ -2,31 +2,67 @@ import { createHash, pbkdf2Sync, randomBytes, timingSafeEqual } from "node:crypt
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { analyzeEmail } from "./intelligence.js";
+import { checkSyntax, readAddress } from "./address.js";
+import { analyzeEmail, explainSaved } from "./intelligence.js";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
-const dataPath = join(__dirname, "..", "..", "data", "db.json");
+const dataDir = process.env.PHYLOC_DATA_DIR || join(__dirname, "..", "..", "data");
+const dataPath = join(dataDir, "db.json");
+
+const RISKY_VERDICTS = ["High Risk", "Critical Risk"];
+const SESSION_TOUCH_MS = 60 * 1000;
+
+function httpError(statusCode, message) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+const ADMIN_ID = "seed-admin";
+// Earlier versions created the admin with this password. It is public, so it must not stay in use.
+const OLD_DEFAULT_PASSWORD = "ChangeMe123!";
+
+// The same two settings PhishX uses, so both products can share one admin sign-in.
+function adminSettings() {
+  return {
+    email: String(process.env.ADMIN_EMAIL || "").trim().toLowerCase(),
+    password: String(process.env.ADMIN_PASSWORD || ""),
+  };
+}
 
 export async function seedDatabase() {
   ensureDataDirectory();
   if (existsSync(dataPath)) {
+    failInterruptedJobs();
+    applyAdminSettings();
     return;
   }
 
-  const adminPassword = hashPassword("ChangeMe123!");
+  const settings = adminSettings();
+  const password = settings.password || randomBytes(12).toString("base64url");
+  const adminPassword = hashPassword(password);
+  const email = settings.email || "admin@phishx.com";
+  if (!settings.password) {
+    console.log(
+      process.env.NODE_ENV === "production"
+        ? "No ADMIN_PASSWORD is set, so nobody can sign in as admin yet. Set it and restart."
+        : `Admin account created. Shown only once: ${email} / ${password}`,
+    );
+  }
   const analysis = await analyzeEmail("billing@vendor-alert.co");
-  const seededLookup = enrichLookup("seed-admin", analysis);
-  const seededKey = buildApiKeyRecord("seed-admin", "Primary API Key");
+  const seededLookup = enrichLookup(ADMIN_ID, analysis);
+  const seededKey = buildApiKeyRecord(ADMIN_ID, "Primary API Key");
 
   writeDatabase({
     users: [
       {
-        id: "seed-admin",
-        email: "admin@phyloc.io",
-        name: "Truemail Admin",
+        id: ADMIN_ID,
+        email,
+        name: "Phyloc Admin",
         role: "admin",
         plan: "enterprise",
         password: adminPassword,
+        settingsPassword: settings.password ? adminPassword : null,
         createdAt: now(),
       },
     ],
@@ -37,7 +73,7 @@ export async function seedDatabase() {
     auditLogs: [
       {
         id: createId("audit"),
-        userId: "seed-admin",
+        userId: ADMIN_ID,
         action: "seeded_workspace",
         description: "Seeded admin account and initial lookup history.",
         createdAt: now(),
@@ -46,27 +82,115 @@ export async function seedDatabase() {
   });
 }
 
+/*
+ * Brings the admin account in line with ADMIN_EMAIL and ADMIN_PASSWORD. A password is
+ * applied once per change of the setting, so one changed later in the app is kept.
+ */
+function applyAdminSettings() {
+  const { email, password } = adminSettings();
+  const db = readDatabase();
+  const admin = db.users.find((user) => user.id === ADMIN_ID);
+  if (!admin) {
+    return;
+  }
+
+  const changes = [];
+  if (email && email !== admin.email) {
+    if (db.users.some((user) => user.email === email)) {
+      console.warn("ADMIN_EMAIL belongs to another account, so the admin keeps its old address.");
+    } else {
+      admin.email = email;
+      changes.push("email");
+    }
+  }
+  if (password && !verifyPassword(password, admin.settingsPassword)) {
+    admin.password = hashPassword(password);
+    admin.settingsPassword = admin.password;
+    db.sessions = db.sessions.filter((session) => session.userId !== ADMIN_ID);
+    changes.push("password");
+  }
+  if (changes.length) {
+    db.auditLogs.push({
+      id: createId("audit"),
+      userId: ADMIN_ID,
+      action: "admin_settings_applied",
+      description: `Admin ${changes.join(" and ")} updated from the server settings.`,
+      createdAt: now(),
+    });
+    writeDatabase(db);
+  }
+  if (verifyPassword(OLD_DEFAULT_PASSWORD, admin.password)) {
+    console.warn("The admin still uses the old default password, which is public. Set ADMIN_PASSWORD and restart.");
+  }
+}
+
+// A bulk job runs in memory, so a restart ends it. Without this it would say "processing" forever.
+function failInterruptedJobs() {
+  const db = readDatabase();
+  const interrupted = db.bulkJobs.filter((job) => job.status === "processing");
+  if (!interrupted.length) {
+    return;
+  }
+
+  interrupted.forEach((job) => {
+    job.status = "failed";
+    job.summary = `Stopped by a server restart after ${job.results.length} of ${job.emails.length} addresses.`;
+  });
+  writeDatabase(db);
+}
+
 export function readDatabase() {
   ensureDataDirectory();
   return JSON.parse(readFileSync(dataPath, "utf-8"));
 }
 
-export function buildDashboard(userId) {
+export function buildDashboard(userId, activeSessionId = null) {
   const db = readDatabase();
   const lookups = db.lookups.filter((entry) => entry.userId === userId).sort(sortByNewest);
   const bulkJobs = db.bulkJobs.filter((entry) => entry.userId === userId).sort(sortByNewest);
   const auditLogs = db.auditLogs.filter((entry) => entry.userId === userId).sort(sortByNewest);
 
   return {
-    lookups,
-    latestLookup: lookups[0] || null,
-    bulkJobs,
+    lookups: lookups.map(summarizeAnalysis),
+    latestLookup: lookups[0] ? summarizeAnalysis(lookups[0]) : null,
+    bulkJobs: bulkJobs.map(summarizeBulkJob),
     auditLogs,
     apiKeys: listApiKeys(userId),
-    sessions: listSessionsForUser(userId),
-    team: listTeam(),
+    sessions: listSessionsForUser(userId, activeSessionId),
+    team: listTeam(userId),
     metrics: buildMetrics(lookups, bulkJobs, auditLogs),
   };
+}
+
+// Lists only need the headline of an analysis. The full record is served by getLookupById.
+function summarizeAnalysis(entry) {
+  return {
+    id: entry.id,
+    email: entry.email,
+    trustScore: entry.trustScore,
+    verdict: entry.verdict,
+    signals: entry.signals || [],
+    breachCount: Math.max(entry.xposedornot?.breaches?.length || 0, entry.leakcheck?.breachCount || 0),
+    createdAt: entry.createdAt || entry.timestamp,
+  };
+}
+
+function summarizeBulkJob(job) {
+  return {
+    id: job.id,
+    name: job.name,
+    status: job.status,
+    progress: job.progress ?? (job.status === "completed" ? 100 : 0),
+    summary: job.summary,
+    total: job.emails.length,
+    results: job.results.map(summarizeAnalysis),
+    createdAt: job.createdAt,
+  };
+}
+
+export function getBulkJobById(userId, jobId) {
+  const job = readDatabase().bulkJobs.find((entry) => entry.userId === userId && entry.id === jobId);
+  return job ? summarizeBulkJob(job) : null;
 }
 
 export function getLegalDocuments() {
@@ -119,12 +243,12 @@ export function getLegalDocuments() {
 
 export function createUser(email, password) {
   if (!email || !password || password.length < 10) {
-    throw new Error("Valid email and password of at least 10 characters are required.");
+    throw httpError(400, "Enter a valid email and a password of at least 10 characters.");
   }
 
   const db = readDatabase();
   if (db.users.some((user) => user.email.toLowerCase() === String(email).toLowerCase())) {
-    throw new Error("An account already exists for that email.");
+    throw httpError(409, "An account already exists for that email.");
   }
 
   const user = {
@@ -183,8 +307,11 @@ export function getUserBySessionToken(token) {
     return null;
   }
 
-  session.lastSeenAt = now();
-  writeDatabase(db);
+  // Saving rewrites the whole file, so record activity once a minute, not on every request.
+  if (Date.now() - new Date(session.lastSeenAt).getTime() > SESSION_TOUCH_MS) {
+    session.lastSeenAt = now();
+    writeDatabase(db);
+  }
   return db.users.find((user) => user.id === session.userId) || null;
 }
 
@@ -197,10 +324,11 @@ export function getSessionByToken(token) {
   return db.sessions.find((entry) => compareHashes(entry.tokenHash, hashValue(token))) || null;
 }
 
-export async function recordLookup(userId, email) {
-  const db = readDatabase();
-  const analysis = await analyzeEmail(email);
+export async function recordLookup(userId, email, options = {}) {
+  const analysis = await analyzeEmail(email, options);
   const lookup = enrichLookup(userId, analysis);
+  // Read after the analysis: it takes seconds, and saving an older copy would undo anything written meanwhile.
+  const db = readDatabase();
   db.lookups.push(lookup);
   const auditEntry = {
     id: createId("audit"),
@@ -224,9 +352,11 @@ export async function recordLookup(userId, email) {
 }
 
 export async function createBulkJob(userId, emails) {
-  const filteredEmails = Array.isArray(emails) ? emails.filter(Boolean).slice(0, 250) : [];
+  const entries = Array.isArray(emails) ? emails.map(readAddress).filter(Boolean) : [];
+  const skipped = entries.filter((entry) => !checkSyntax(entry).valid);
+  const filteredEmails = entries.filter((entry) => checkSyntax(entry).valid).slice(0, 250);
   if (!filteredEmails.length) {
-    throw new Error("Provide at least one email address.");
+    throw httpError(400, skipped.length ? "None of these entries is an email address." : "Provide at least one email address.");
   }
 
   const job = {
@@ -281,12 +411,12 @@ export async function createBulkJob(userId, emails) {
       const finalDb = readDatabase();
       const finalJob = finalDb.bulkJobs.find(j => j.id === job.id);
       if (finalJob) {
-        const highRisk = results.filter((item) => item.verdict === "High Risk").length;
+        const highRisk = results.filter((item) => RISKY_VERDICTS.includes(item.verdict)).length;
         const caution = results.filter((item) => item.verdict === "Caution").length;
         
         finalJob.status = "completed";
         finalJob.progress = 100;
-        finalJob.summary = `${total} scanned, ${highRisk} high risk, ${caution} caution.`;
+        finalJob.summary = `${total} scanned, ${highRisk} high or critical risk, ${caution} caution.`;
         writeDatabase(finalDb);
       }
     } catch (e) {
@@ -301,7 +431,7 @@ export async function createBulkJob(userId, emails) {
     }
   })();
 
-  return { job, auditEntry };
+  return { job: summarizeBulkJob(job), skipped, auditEntry };
 }
 
 export function createApiKey(userId, name) {
@@ -317,6 +447,26 @@ export function createApiKey(userId, name) {
   });
   writeDatabase(db);
   return { plaintextKey: key.plaintextKey, apiKeys: listApiKeys(userId) };
+}
+
+export function revokeApiKey(userId, keyId) {
+  const db = readDatabase();
+  const key = db.apiKeys.find((entry) => entry.userId === userId && entry.id === keyId);
+  if (!key) {
+    throw httpError(404, "API key not found.");
+  }
+
+  db.apiKeys = db.apiKeys.filter((entry) => entry !== key);
+  const auditEntry = {
+    id: createId("audit"),
+    userId,
+    action: "api_key_revoked",
+    description: `Revoked API key ${key.name}.`,
+    createdAt: now(),
+  };
+  db.auditLogs.push(auditEntry);
+  writeDatabase(db);
+  return auditEntry;
 }
 
 export function rotateApiKey(userId) {
@@ -358,7 +508,7 @@ export function revokeSession(userId, sessionId) {
   const before = db.sessions.length;
   db.sessions = db.sessions.filter((entry) => !(entry.userId === userId && entry.id === sessionId));
   if (db.sessions.length === before) {
-    throw new Error("Session not found.");
+    throw httpError(404, "Session not found.");
   }
 
   const auditEntry = {
@@ -375,17 +525,17 @@ export function revokeSession(userId, sessionId) {
 
 export function updatePassword(userId, currentPassword, nextPassword) {
   if (!nextPassword || nextPassword.length < 10) {
-    throw new Error("New password must be at least 10 characters.");
+    throw httpError(400, "New password must be at least 10 characters.");
   }
 
   const db = readDatabase();
   const user = db.users.find((entry) => entry.id === userId);
   if (!user) {
-    throw new Error("User not found.");
+    throw httpError(404, "User not found.");
   }
 
   if (!verifyPassword(currentPassword, user.password)) {
-    throw new Error("Current password is incorrect.");
+    throw httpError(400, "Current password is incorrect.");
   }
 
   user.password = hashPassword(nextPassword);
@@ -404,13 +554,13 @@ export function updatePassword(userId, currentPassword, nextPassword) {
 export function updateProfile(userId, name) {
   const trimmed = String(name || "").trim();
   if (!trimmed) {
-    throw new Error("Name is required.");
+    throw httpError(400, "Name is required.");
   }
 
   const db = readDatabase();
   const user = db.users.find((entry) => entry.id === userId);
   if (!user) {
-    throw new Error("User not found.");
+    throw httpError(404, "User not found.");
   }
 
   user.name = trimmed;
@@ -428,7 +578,20 @@ export function updateProfile(userId, name) {
 
 export function getLookupById(userId, lookupId) {
   const db = readDatabase();
-  return db.lookups.find((entry) => entry.userId === userId && entry.id === lookupId) || null;
+  const lookup = db.lookups.find((entry) => entry.userId === userId && entry.id === lookupId);
+  return lookup ? withBreakdown(lookup) : null;
+}
+
+export function listLookups(userId) {
+  return readDatabase()
+    .lookups.filter((entry) => entry.userId === userId)
+    .sort(sortByNewest)
+    .map(withBreakdown);
+}
+
+// Lookups saved before the engine kept its working get it worked out from their stored answers.
+function withBreakdown(lookup) {
+  return lookup.breakdown ? lookup : { ...lookup, breakdown: explainSaved(lookup) };
 }
 
 export function listApiKeys(userId) {
@@ -444,7 +607,7 @@ export function listApiKeys(userId) {
     }));
 }
 
-export function listSessionsForUser(userId) {
+export function listSessionsForUser(userId, activeSessionId = null) {
   const db = readDatabase();
   return db.sessions
     .filter((entry) => entry.userId === userId)
@@ -454,12 +617,16 @@ export function listSessionsForUser(userId) {
       ipAddress: entry.ipAddress,
       createdAt: entry.createdAt,
       lastSeenAt: entry.lastSeenAt,
+      current: entry.id === activeSessionId,
     }));
 }
 
-export function listTeam() {
+// Only admins see every account. Anyone can register, so everyone else sees just themselves.
+export function listTeam(userId) {
   const db = readDatabase();
-  return db.users.map(sanitizeUser);
+  const viewer = db.users.find((user) => user.id === userId);
+  const visible = viewer?.role === "admin" ? db.users : db.users.filter((user) => user.id === userId);
+  return visible.map(sanitizeUser);
 }
 
 export function sanitizeUser(user) {
@@ -479,7 +646,7 @@ export function verifyPassword(password, storedValue) {
     return false;
   }
 
-  const candidate = pbkdf2Sync(password, salt, 310000, 32, "sha256").toString("hex");
+  const candidate = pbkdf2Sync(String(password || ""), salt, 310000, 32, "sha256").toString("hex");
   return compareHashes(hash, candidate);
 }
 
@@ -515,7 +682,7 @@ function buildApiKeyRecord(userId, name) {
 }
 
 function buildMetrics(lookups, bulkJobs, auditLogs) {
-  const highRiskCount = lookups.filter((entry) => entry.verdict === "High Risk").length;
+  const highRiskCount = lookups.filter((entry) => RISKY_VERDICTS.includes(entry.verdict)).length;
   return [
     { label: "Lookups", value: String(lookups.length), detail: "Persisted single-email analyses" },
     { label: "High Risk", value: String(highRiskCount), detail: "Verdicts requiring extra verification" },
